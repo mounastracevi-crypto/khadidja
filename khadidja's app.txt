@@ -1,0 +1,472 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getFirestore, 
+  collection, 
+  addDoc, 
+  onSnapshot, 
+  doc, 
+  updateDoc, 
+  deleteDoc,
+  query,
+  writeBatch
+} from 'firebase/firestore';
+import { 
+  getAuth, 
+  signInAnonymously, 
+  signInWithCustomToken, 
+  onAuthStateChanged 
+} from 'firebase/auth';
+import { 
+  Users, 
+  Plus, 
+  MessageSquare, 
+  Search, 
+  Trash2, 
+  CheckCircle, 
+  Clock, 
+  Heart,
+  Send,
+  Filter,
+  FileUp,
+  X,
+  Check,
+  Sparkles,
+  BrainCircuit,
+  Volume2,
+  Loader2,
+  Mail,
+  Table,
+  Link as LinkIcon,
+  Square,
+  CheckSquare,
+  MessagesSquare
+} from 'lucide-react';
+
+// --- Firebase & Gemini Config ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'donor-app-v2';
+const apiKey = ""; // Managed by environment
+
+const App = () => {
+  const [user, setUser] = useState(null);
+  const [donors, setDonors] = useState([]);
+  const [searchTerm, setSearchTerm] = useState('');
+  const [filterType, setFilterType] = useState('الكل');
+  const [filterStatus, setFilterStatus] = useState('الكل');
+  const [loading, setLoading] = useState(true);
+  const [showModal, setShowModal] = useState(false);
+  const [showSheetModal, setShowSheetModal] = useState(false);
+  const [showBulkModal, setShowBulkModal] = useState(false);
+  const [sheetUrl, setSheetUrl] = useState('');
+  
+  // Selection States
+  const [selectedIds, setSelectedIds] = useState([]);
+
+  // AI & Action States
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiAdvice, setAiAdvice] = useState('');
+  const [showAiModal, setShowAiModal] = useState(false);
+  const [generatedMessage, setGeneratedMessage] = useState('');
+  const [emailSubject, setEmailSubject] = useState('');
+  const [selectedDonorForAction, setSelectedDonorForAction] = useState(null);
+
+  const [formData, setFormData] = useState({
+    name: '', phone: '', email: '', type: 'نقدي', status: 'نشط', 
+    lastDonation: new Date().toISOString().split('T')[0]
+  });
+
+  // 1. Auth & Data Listeners
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (e) { console.error(e); }
+    };
+    initAuth();
+    return onAuthStateChanged(auth, setUser);
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    const q = query(collection(db, 'artifacts', appId, 'public', 'data', 'donors'));
+    return onSnapshot(q, (snapshot) => {
+      setDonors(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+      setLoading(false);
+    }, () => setLoading(false));
+  }, [user]);
+
+  // --- AI Integrations (Gemini API) ---
+
+  const callGemini = async (prompt, systemPrompt = "أنت مساعد ذكي لإدارة جمعية خيرية.") => {
+    setAiLoading(true);
+    let retries = 0;
+    const maxRetries = 5;
+    
+    while (retries < maxRetries) {
+      try {
+        const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            systemInstruction: { parts: [{ text: systemPrompt }] }
+          })
+        });
+        const data = await response.json();
+        setAiLoading(false);
+        return data.candidates?.[0]?.content?.parts?.[0]?.text;
+      } catch (e) {
+        retries++;
+        await new Promise(r => setTimeout(r, Math.pow(2, retries) * 1000));
+      }
+    }
+    setAiLoading(false);
+    return "عذراً، حدث خطأ أثناء الاتصال بالذكاء الاصطناعي.";
+  };
+
+  const generateBulkAiMessage = async () => {
+    const count = selectedIds.length;
+    const prompt = `اكتب رسالة جماعية لـ ${count} متبرع بمناسبة حملة تبرعات جديدة. اجعل الرسالة ملهمة، مقتضبة، ومناسبة للواتساب والبريد.`;
+    const msg = await callGemini(prompt, "أنت خبير تسويق في المنظمات الخيرية.");
+    setGeneratedMessage(msg);
+    setEmailSubject('حملة خيرية جديدة - جود برو');
+    setShowBulkModal(true);
+  };
+
+  const generateSmartEmail = async (donor) => {
+    const prompt = `اكتب بريداً إلكترونياً رسمياً ومؤثراً للمتبرع "${donor.name}" بخصوص تبرعه من نوع "${donor.type}". 
+    أرجع النتيجة بتنسيق: [العنوان: الموضوع هنا] [النص: محتوى الرسالة هنا]`;
+    
+    const result = await callGemini(prompt, "أنت خبير في صياغة مراسلات الجمعيات الخيرية الرسمية.");
+    const subjectMatch = result.match(/\[العنوان:\s*(.*?)\]/);
+    const bodyMatch = result.match(/\[النص:\s*([\s\S]*?)\]/);
+    const subject = subjectMatch ? subjectMatch[1] : "رسالة شكر وتقدير";
+    const body = bodyMatch ? bodyMatch[1] : result;
+
+    setEmailSubject(subject);
+    setGeneratedMessage(body);
+    setSelectedDonorForAction(donor);
+    setShowAiModal(true);
+  };
+
+  const generateSmartMessage = async (donor) => {
+    const prompt = `اكتب رسالة شكر رقيقة ومخصصة للمتبرع "${donor.name}". اجعلها مناسبة للواتساب.`;
+    const msg = await callGemini(prompt, "أنت كاتب محتوى مبدع متخصص في العمل الخيري.");
+    setGeneratedMessage(msg);
+    setEmailSubject('');
+    setSelectedDonorForAction(donor);
+    setShowAiModal(true);
+  };
+
+  // --- Actions ---
+
+  const handleBulkAction = (type) => {
+    const selectedDonors = donors.filter(d => selectedIds.includes(d.id));
+    if (type === 'whatsapp') {
+      selectedDonors.forEach((donor, index) => {
+        setTimeout(() => {
+          const url = `https://wa.me/${donor.phone}?text=${encodeURIComponent(generatedMessage)}`;
+          window.open(url, '_blank');
+        }, index * 1000); // Small delay to prevent browser blocking multiple popups
+      });
+    } else {
+      const emails = selectedDonors.map(d => d.email).filter(e => e).join(',');
+      window.open(`mailto:${emails}?subject=${encodeURIComponent(emailSubject)}&body=${encodeURIComponent(generatedMessage)}`, '_blank');
+    }
+  };
+
+  const toggleSelectAll = () => {
+    if (selectedIds.length === filteredDonors.length) {
+      setSelectedIds([]);
+    } else {
+      setSelectedIds(filteredDonors.map(d => d.id));
+    }
+  };
+
+  const toggleSelect = (id) => {
+    setSelectedIds(prev => prev.includes(id) ? prev.filter(i => i !== id) : [...prev, id]);
+  };
+
+  const handleSheetImport = async () => {
+    if (!sheetUrl) return;
+    setAiLoading(true);
+    try {
+      let csvUrl = sheetUrl;
+      if (sheetUrl.includes('/edit')) {
+        csvUrl = sheetUrl.split('/edit')[0] + '/export?format=csv';
+      }
+      const response = await fetch(csvUrl);
+      const csvData = await response.text();
+      const lines = csvData.split('\n');
+      const batch = writeBatch(db);
+      for (let i = 1; i < lines.length; i++) {
+        const parts = lines[i].split(',').map(s => s.trim().replace(/^"|"$/g, ''));
+        const [name, phone, type, email] = parts;
+        if (name && phone) {
+          const newDocRef = doc(collection(db, 'artifacts', appId, 'public', 'data', 'donors'));
+          batch.set(newDocRef, {
+            name, phone, type: type || 'نقدي', email: email || '', status: 'نشط',
+            lastDonation: new Date().toISOString().split('T')[0],
+            createdAt: new Date().toISOString()
+          });
+        }
+      }
+      await batch.commit();
+      setShowSheetModal(false);
+      setSheetUrl('');
+    } catch (e) { console.error("Import Error", e); }
+    setAiLoading(false);
+  };
+
+  const filteredDonors = useMemo(() => {
+    return donors.filter(d => {
+      const matchesSearch = d.name.toLowerCase().includes(searchTerm.toLowerCase()) || d.phone.includes(searchTerm);
+      const matchesType = filterType === 'الكل' || d.type === filterType;
+      const matchesStatus = filterStatus === 'الكل' || d.status === filterStatus;
+      return matchesSearch && matchesType && matchesStatus;
+    });
+  }, [donors, searchTerm, filterType, filterStatus]);
+
+  return (
+    <div className="min-h-screen bg-gray-50 text-right font-sans" dir="rtl">
+      {/* Top Header */}
+      <header className="bg-white shadow-sm border-b sticky top-0 z-20">
+        <div className="max-w-7xl mx-auto px-4 h-16 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <Heart className="text-red-500 fill-current" />
+            <h1 className="text-xl font-bold text-gray-800">جود برو | مراسلات جماعية</h1>
+          </div>
+          <div className="flex gap-2">
+            <button onClick={() => setShowSheetModal(true)} className="flex items-center gap-2 px-4 py-2 bg-green-50 text-green-700 rounded-lg border border-green-200 hover:bg-green-100 transition">
+              <Table size={18} />
+              <span>Sheets</span>
+            </button>
+            <button onClick={() => setShowModal(true)} className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition">
+              <Plus size={18} />
+              <span>إضافة</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-7xl mx-auto px-4 py-6">
+        {/* Bulk Selection Actions */}
+        {selectedIds.length > 0 && (
+          <div className="bg-blue-600 text-white p-4 rounded-xl shadow-lg mb-6 flex items-center justify-between animate-in slide-in-from-top-4">
+            <div className="flex items-center gap-4">
+              <span className="bg-white text-blue-600 font-bold px-3 py-1 rounded-full">{selectedIds.length}</span>
+              <span className="font-medium">متبرع تم تحديدهم</span>
+            </div>
+            <div className="flex gap-3">
+              <button 
+                onClick={generateBulkAiMessage}
+                disabled={aiLoading}
+                className="bg-white/20 hover:bg-white/30 px-4 py-2 rounded-lg flex items-center gap-2 backdrop-blur-md transition border border-white/30"
+              >
+                {aiLoading ? <Loader2 className="animate-spin" size={18} /> : <Sparkles size={18} />}
+                صياغة رسالة جماعية ✨
+              </button>
+              <button onClick={() => setSelectedIds([])} className="text-white/80 hover:text-white transition p-2">
+                <X size={20} />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Filters */}
+        <div className="bg-white p-4 rounded-xl shadow-sm mb-6 flex flex-wrap gap-4 items-center border border-gray-100">
+          <div className="relative flex-1 min-w-[250px]">
+            <Search className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400" size={18} />
+            <input 
+              type="text" 
+              placeholder="ابحث بالاسم أو الهاتف..." 
+              className="w-full pr-10 pl-4 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+            />
+          </div>
+          <select className="px-4 py-2 border border-gray-200 rounded-lg bg-white" value={filterType} onChange={(e) => setFilterType(e.target.value)}>
+            <option value="الكل">جميع الأنواع</option>
+            <option value="نقدي">نقدي</option><option value="عيني">عيني</option>
+          </select>
+        </div>
+
+        {/* Donors Table */}
+        <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
+          <table className="w-full text-right">
+            <thead className="bg-gray-50 border-b">
+              <tr>
+                <th className="px-6 py-4 w-10">
+                  <button onClick={toggleSelectAll} className="text-gray-400 hover:text-blue-600 transition">
+                    {selectedIds.length === filteredDonors.length && filteredDonors.length > 0 ? <CheckSquare className="text-blue-600" /> : <Square />}
+                  </button>
+                </th>
+                <th className="px-6 py-4 font-bold text-gray-600">المتبرع</th>
+                <th className="px-6 py-4 font-bold text-gray-600">التصنيف</th>
+                <th className="px-6 py-4 font-bold text-gray-600 text-center">تواصل فردي ✨</th>
+                <th className="px-6 py-4 font-bold text-gray-600 text-center">إدارة</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-gray-100">
+              {filteredDonors.map((donor) => (
+                <tr key={donor.id} className={`hover:bg-gray-50 transition ${selectedIds.includes(donor.id) ? 'bg-blue-50/50' : ''}`}>
+                  <td className="px-6 py-4">
+                    <button onClick={() => toggleSelect(donor.id)} className="text-gray-400 hover:text-blue-600 transition">
+                      {selectedIds.includes(donor.id) ? <CheckSquare className="text-blue-600" /> : <Square />}
+                    </button>
+                  </td>
+                  <td className="px-6 py-4">
+                    <div className="font-bold text-gray-900">{donor.name}</div>
+                    <div className="text-xs text-gray-500">{donor.phone}</div>
+                  </td>
+                  <td className="px-6 py-4">
+                    <span className="text-sm px-2 py-1 bg-gray-100 rounded text-gray-600">{donor.type}</span>
+                  </td>
+                  <td className="px-6 py-4">
+                    <div className="flex justify-center gap-2">
+                      <button onClick={() => generateSmartMessage(donor)} className="p-2 bg-green-50 text-green-600 rounded-lg hover:bg-green-100"><MessageSquare size={16} /></button>
+                      <button onClick={() => generateSmartEmail(donor)} disabled={!donor.email} className="p-2 bg-red-50 text-red-600 rounded-lg hover:bg-red-100 disabled:opacity-30"><Mail size={16} /></button>
+                    </div>
+                  </td>
+                  <td className="px-6 py-4 text-center">
+                    <button onClick={async () => await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'donors', donor.id))} className="text-gray-400 hover:text-red-500"><Trash2 size={18} /></button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </main>
+
+      {/* Bulk Message Modal */}
+      {showBulkModal && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-white w-full max-w-2xl rounded-2xl shadow-2xl overflow-hidden">
+            <div className="p-6 bg-blue-600 text-white flex justify-between items-center">
+              <h3 className="text-xl font-bold flex items-center gap-2"><MessagesSquare /> إرسال رسالة جماعية ({selectedIds.length})</h3>
+              <button onClick={() => setShowBulkModal(false)}><X /></button>
+            </div>
+            <div className="p-6 space-y-4">
+              <div>
+                <label className="block text-sm font-bold text-gray-700 mb-2">عنوان الحملة (للبريد)</label>
+                <input 
+                  className="w-full border p-3 rounded-xl outline-none focus:ring-2 focus:ring-blue-500"
+                  value={emailSubject}
+                  onChange={e => setEmailSubject(e.target.value)}
+                />
+              </div>
+              <div>
+                <label className="block text-sm font-bold text-gray-700 mb-2">محتوى الرسالة</label>
+                <textarea 
+                  className="w-full h-48 border p-4 rounded-xl outline-none focus:ring-2 focus:ring-blue-500 resize-none"
+                  value={generatedMessage}
+                  onChange={e => setGeneratedMessage(e.target.value)}
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-4">
+                <button 
+                  onClick={() => handleBulkAction('whatsapp')}
+                  className="bg-green-600 text-white py-4 rounded-xl font-bold hover:bg-green-700 flex items-center justify-center gap-2"
+                >
+                  <Send size={20} /> إرسال عبر واتساب
+                </button>
+                <button 
+                  onClick={() => handleBulkAction('email')}
+                  className="bg-red-600 text-white py-4 rounded-xl font-bold hover:bg-red-700 flex items-center justify-center gap-2"
+                >
+                  <Mail size={20} /> إرسال عبر البريد
+                </button>
+              </div>
+              <p className="text-center text-xs text-gray-400">ملاحظة: عند الإرسال عبر واتساب، سيتم فتح تبويبات متعددة بشكل متتابع.</p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Individual AI Modal */}
+      {showAiModal && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-white w-full max-w-lg rounded-2xl shadow-2xl overflow-hidden">
+            <div className="p-6 border-b flex justify-between items-center bg-purple-50">
+              <h3 className="text-xl font-bold flex items-center gap-2 text-purple-700"><Sparkles /> صياغة ذكية ✨</h3>
+              <button onClick={() => setShowAiModal(false)}><X /></button>
+            </div>
+            <div className="p-6 space-y-4">
+              <div className="p-4 bg-gray-50 rounded-xl border border-gray-200 text-gray-800 whitespace-pre-wrap leading-relaxed max-h-60 overflow-y-auto">
+                {generatedMessage}
+              </div>
+              <div className="flex flex-col gap-2">
+                {emailSubject ? (
+                   <button 
+                   onClick={() => window.open(`mailto:${selectedDonorForAction.email}?subject=${encodeURIComponent(emailSubject)}&body=${encodeURIComponent(generatedMessage)}`, '_blank')}
+                   className="bg-red-600 text-white py-3 rounded-xl font-bold flex items-center justify-center gap-2"
+                 >
+                   <Mail size={20} /> إرسال بريد
+                 </button>
+                ) : (
+                  <button 
+                    onClick={() => window.open(`https://wa.me/${selectedDonorForAction.phone}?text=${encodeURIComponent(generatedMessage)}`, '_blank')}
+                    className="bg-green-600 text-white py-3 rounded-xl font-bold flex items-center justify-center gap-2"
+                  >
+                    <Send size={20} /> إرسال واتساب
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Import Sheet Modal */}
+      {showSheetModal && (
+        <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
+          <div className="bg-white w-full max-w-md rounded-2xl shadow-2xl p-6">
+            <h3 className="text-xl font-bold mb-4 flex items-center gap-2 text-green-700"><Table /> استيراد من Google Sheets</h3>
+            <input 
+              className="w-full border p-3 rounded-xl mb-4 outline-none focus:ring-2 focus:ring-green-500" 
+              placeholder="ضع رابط المشاركة هنا..." 
+              value={sheetUrl}
+              onChange={e => setSheetUrl(e.target.value)}
+            />
+            <button 
+              onClick={handleSheetImport}
+              disabled={aiLoading}
+              className="w-full bg-green-600 text-white py-3 rounded-xl font-bold flex items-center justify-center gap-2"
+            >
+              {aiLoading ? <Loader2 className="animate-spin" /> : <Check />} استيراد الآن
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Manual Add Modal */}
+      {showModal && (
+        <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
+          <div className="bg-white w-full max-w-md rounded-2xl shadow-2xl p-6">
+            <h3 className="text-xl font-bold mb-4">متبرع جديد</h3>
+            <form onSubmit={async (e) => {
+              e.preventDefault();
+              await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'donors'), {...formData, createdAt: new Date().toISOString()});
+              setShowModal(false);
+            }} className="space-y-4">
+              <input required placeholder="الاسم" className="w-full border p-2 rounded-lg" onChange={e => setFormData({...formData, name: e.target.value})} />
+              <input required placeholder="الهاتف" className="w-full border p-2 rounded-lg" onChange={e => setFormData({...formData, phone: e.target.value})} />
+              <input placeholder="البريد" className="w-full border p-2 rounded-lg" onChange={e => setFormData({...formData, email: e.target.value})} />
+              <button type="submit" className="w-full bg-blue-600 text-white py-3 rounded-xl font-bold">إضافة</button>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default App;
